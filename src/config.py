@@ -24,21 +24,41 @@ DISPOSAL_NETWORKS_CSV = RESOURCES_DIR / "DSNY_s_Refuse_and_Recycling_Disposal_Ne
 SECTIONS_SHP = RESOURCES_DIR / "DSNY_Sections" / "DSNY_sections.shp"
 FREQUENCIES_SHP = RESOURCES_DIR / "DSNY_Citywide_collection_frequencies" / "Citywide_frequencies.shp"
 
+# ---------------------------------------------------------------------------
+# Dev mode — set DEV_MODE=1 to run on a small subset of districts.
+# Dev runs write to their own directories so they can never be mistaken for
+# (or block a rebuild of) full-data results.
+# ---------------------------------------------------------------------------
+DEV_MODE = os.environ.get("DEV_MODE", "0") == "1"
+DEV_N_DISTRICTS = 10  # districts kept in dev mode (all of their rows are kept)
+
 # Pipeline outputs
-DATA_PROCESSED = PROJECT_ROOT / "data" / "processed"
-DATA_SPATIAL = PROJECT_ROOT / "data" / "spatial"
-OUTPUTS_DIR = PROJECT_ROOT / "outputs"
+if DEV_MODE:
+    DATA_PROCESSED = PROJECT_ROOT / "data" / "dev" / "processed"
+    OUTPUTS_DIR = PROJECT_ROOT / "outputs" / "dev"
+    LOGS_DIR = PROJECT_ROOT / "logs" / "dev"
+else:
+    DATA_PROCESSED = PROJECT_ROOT / "data" / "processed"
+    OUTPUTS_DIR = PROJECT_ROOT / "outputs"
+    LOGS_DIR = PROJECT_ROOT / "logs"
+DATA_SPATIAL = PROJECT_ROOT / "data" / "spatial"  # independent of DEV_MODE
 FIGURES_DIR = OUTPUTS_DIR / "figures"
 INTERACTIVE_DIR = OUTPUTS_DIR / "interactive"
 MODELS_DIR = OUTPUTS_DIR / "models"
 RESULTS_DIR = OUTPUTS_DIR / "results"
-LOGS_DIR = PROJECT_ROOT / "logs"
 
-# ---------------------------------------------------------------------------
-# Dev mode — set DEV_MODE=1 env var to process a 10% sample
-# ---------------------------------------------------------------------------
-DEV_MODE = os.environ.get("DEV_MODE", "0") == "1"
-DEV_SAMPLE_FRAC = 0.10
+# Census ACS 5-year vintage used for section population. 2010 (2006-2010)
+# sits inside the 2003-2015 study window and uses 2010 tract boundaries.
+CENSUS_ACS_YEAR = 2010
+
+# The Census Data API requires a (free) key. Put CENSUS_API_KEY=... in a
+# .env file at the project root (see .env.example); it is never committed.
+try:
+    from dotenv import load_dotenv
+    load_dotenv(PROJECT_ROOT / ".env")
+except ImportError:
+    pass
+CENSUS_API_KEY = os.environ.get("CENSUS_API_KEY") or None
 
 # ---------------------------------------------------------------------------
 # Reproducibility
@@ -207,13 +227,15 @@ DROP_SECTIONS = [
 ]
 
 
-def clean_district_code(code: str) -> str:
+def clean_section_code(code: str) -> str:
     """
-    Normalize district/section codes to match DSNY shapefile naming.
+    Normalize a raw *section* code to match DSNY shapefile naming.
 
     Ported from resources/ml-waste-master/waste.py:clean_district().
     Handles Queens (QS/QN→QE), Manhattan (M→MN), Bronx, Brooklyn
-    (BKW→BKS, some BKE→BKN) remappings.
+    (BKW→BKS, some BKE→BKN) remappings. The rules rely on the trailing
+    three characters being the section number, so this must not be applied
+    to district codes; use section_to_district() on the result instead.
     """
     code = str(code).strip()
     if not code:
@@ -243,6 +265,22 @@ def clean_district_code(code: str) -> str:
             return code
     else:
         return code
+
+
+# Backwards-compatible alias (older notebooks import this name).
+clean_district_code = clean_section_code
+
+
+def section_to_district(section_code: str) -> str:
+    """
+    District code for a normalized section code.
+
+    Shapefile-style section codes are the district code plus one section
+    digit (e.g. BKN011 → BKN01, BX011 → BX01, MN011 → MN01), so the district
+    is everything but the last character. This is the single definition used
+    by both the data pipeline and the maps.
+    """
+    return str(section_code).strip()[:-1]
 
 
 def extract_borough(district_code: str) -> str:

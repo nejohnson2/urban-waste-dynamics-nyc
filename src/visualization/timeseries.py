@@ -42,7 +42,7 @@ def plot_citywide_totals(df: pd.DataFrame):
     # Total
     axes[0].plot(totals.index, totals["tons_total"], linewidth=0.8, color="black")
     axes[0].set_ylabel("Tons / Week")
-    axes[0].set_title("NYC Total Waste Collection — Weekly Tonnage")
+    axes[0].set_title("NYC Curbside Collection (Refuse + Paper + MGP) — Weekly Tonnage")
 
     # By stream
     for col, label in [

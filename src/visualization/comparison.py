@@ -62,7 +62,6 @@ def plot_silhouette_curves():
     """Silhouette score vs k for each method."""
     logger.info("Plotting silhouette curves...")
 
-    import glob as glob_mod
     sil_files = list(RESULTS_DIR.glob("silhouette_*.csv"))
     if not sil_files:
         logger.warning("No silhouette curve files found")
@@ -143,7 +142,7 @@ def plot_prediction_comparison():
     fig, axes = plt.subplots(1, 2, figsize=(16, 6))
 
     # Box plot of RMSE by model
-    sns.boxplot(data=rmse_by, x="model", y="rmse", ax=axes[0], palette="Set2")
+    sns.boxplot(data=rmse_by, x="model", y="rmse", hue="model", ax=axes[0], palette="Set2", legend=False)
     axes[0].set_title("RMSE Distribution by Model")
     axes[0].set_xlabel("Model")
     axes[0].set_ylabel("RMSE (Tons/Week)")
@@ -153,18 +152,28 @@ def plot_prediction_comparison():
     if comp_path.exists():
         comp = pd.read_csv(comp_path, index_col=0)
 
-        metrics_to_plot = ["rmse", "mae", "mape"]
-        available = [m for m in metrics_to_plot if m in comp.columns]
-
+        # RMSE and MAE are in tons; MAPE is a fraction, so it gets its own axis
         x = np.arange(len(comp))
         width = 0.25
-        for i, metric in enumerate(available):
-            axes[1].bar(x + i * width, comp[metric], width, label=metric.upper())
+        for i, metric in enumerate([m for m in ["rmse", "mae"] if m in comp.columns]):
+            axes[1].bar(x + (i - 1) * width, comp[metric], width, label=metric.upper())
+        axes[1].set_ylabel("Tons / Week")
 
-        axes[1].set_xticks(x + width)
+        handles, labels = axes[1].get_legend_handles_labels()
+        if "mape" in comp.columns:
+            ax_pct = axes[1].twinx()
+            bars = ax_pct.bar(
+                x + width, comp["mape"] * 100, width, color="gray", label="MAPE (%)"
+            )
+            ax_pct.set_ylabel("MAPE (%)")
+            ax_pct.grid(False)
+            handles.append(bars)
+            labels.append("MAPE (%)")
+
+        axes[1].set_xticks(x)
         axes[1].set_xticklabels(comp.index, rotation=45)
-        axes[1].set_title("Overall Model Metrics")
-        axes[1].legend()
+        axes[1].set_title("Overall Model Metrics (52-week-ahead forecasts)")
+        axes[1].legend(handles, labels)
 
     plt.tight_layout()
     fig.savefig(FIGURES_DIR / "prediction_comparison.png", dpi=DPI, bbox_inches="tight")

@@ -11,16 +11,39 @@ Usage:
 import sys
 
 import pandas as pd
-from tqdm import tqdm
 
 from src.config import (
     DATA_PROCESSED,
-    PRIMARY_STREAMS,
     STREAM_COL_NAMES,
     setup_logging,
 )
 
 logger = setup_logging("aggregate")
+
+
+def fill_missing_weeks(
+    weekly: pd.DataFrame, group_col: str, value_cols: list[str]
+) -> pd.DataFrame:
+    """
+    Put every group on a gap-free weekly (Monday) grid between its first and
+    last observed week. Weeks with no recorded loads get 0 tons, so that
+    lags, rolling windows and model sequences count calendar weeks.
+    """
+    frames = []
+    for gid, g in weekly.groupby(group_col, observed=True, sort=True):
+        idx = pd.date_range(g["week_start"].min(), g["week_start"].max(), freq="W-MON")
+        filled = g.set_index("week_start")[value_cols].reindex(idx, fill_value=0.0)
+        filled.index.name = "week_start"
+        filled = filled.reset_index()
+        filled.insert(0, group_col, gid)
+        frames.append(filled)
+    out = pd.concat(frames, ignore_index=True)
+    n_filled = len(out) - len(weekly)
+    logger.info(
+        f"  {group_col}: filled {n_filled:,} missing group-weeks with 0 "
+        f"({n_filled / max(len(out), 1):.2%} of the grid)"
+    )
+    return out
 
 
 def build_weekly_agg(df: pd.DataFrame, group_col: str) -> pd.DataFrame:
@@ -81,6 +104,11 @@ def build_weekly_agg(df: pd.DataFrame, group_col: str) -> pd.DataFrame:
         format="%G-W%V-%u",
     )
 
+    # Gap-free weekly grid per group, then recompute the total
+    pivoted[group_col] = pivoted[group_col].astype(str)
+    pivoted = fill_missing_weeks(pivoted, group_col, stream_cols)
+    pivoted["tons_total"] = pivoted[stream_cols].sum(axis=1)
+
     # Sort for rolling calculations
     pivoted = pivoted.sort_values([group_col, "week_start"]).reset_index(drop=True)
 
@@ -95,9 +123,6 @@ def build_weekly_agg(df: pd.DataFrame, group_col: str) -> pd.DataFrame:
                 pivoted.groupby(group_col)[stream_col]
                 .transform(lambda x: x.rolling(window, min_periods=1).mean())
             )
-
-    # Drop intermediate columns
-    pivoted = pivoted.drop(columns=["iso_year", "iso_week"])
 
     return pivoted
 

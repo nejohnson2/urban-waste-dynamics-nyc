@@ -12,16 +12,16 @@ import sys
 import warnings
 
 import geopandas as gpd
-import numpy as np
 import pandas as pd
 
 from src.config import (
-    DATA_PROCESSED,
+    CENSUS_ACS_YEAR,
+    CENSUS_API_KEY,
     DATA_SPATIAL,
     FREQUENCIES_SHP,
     NYC_COUNTY_FIPS,
     SECTIONS_SHP,
-    clean_district_code,
+    section_to_district,
     setup_logging,
 )
 
@@ -58,6 +58,8 @@ def load_dsny_sections() -> gpd.GeoDataFrame:
     logger.info(f"  Using '{code_col}' as section identifier")
     gdf = gdf.rename(columns={code_col: "Section_Code"})
     gdf["Section_Code"] = gdf["Section_Code"].astype(str).str.strip()
+    gdf["District_Code"] = gdf["Section_Code"].map(section_to_district)
+    logger.info(f"  {gdf['District_Code'].nunique()} districts derived from section codes")
 
     # Reproject to EPSG:4326 for Census compatibility, keep a projected copy
     if gdf.crs is None:
@@ -71,7 +73,7 @@ def load_dsny_sections() -> gpd.GeoDataFrame:
     return gdf
 
 
-def load_collection_frequencies() -> gpd.GeoDataFrame:
+def load_collection_frequencies() -> gpd.GeoDataFrame | None:
     """Load citywide collection frequencies shapefile."""
     if not FREQUENCIES_SHP.exists():
         logger.warning(f"Frequencies shapefile not found: {FREQUENCIES_SHP}")
@@ -83,84 +85,92 @@ def load_collection_frequencies() -> gpd.GeoDataFrame:
     return gdf
 
 
-def fetch_census_population() -> gpd.GeoDataFrame:
+def fetch_census_population() -> gpd.GeoDataFrame | None:
     """
-    Fetch Census tract-level population for NYC using cenpy.
+    Fetch tract-level total population (ACS 5-year, table B01001) for the
+    five NYC counties from the Census Data API, with tract geometries from
+    TIGERweb. Requires network access and a Census API key in the
+    CENSUS_API_KEY environment variable (.env); TIGERweb needs no key.
 
-    Falls back to a simpler approach if cenpy has issues.
+    Returns None if the fetch fails, in which case the population join is
+    skipped.
     """
-    logger.info("Fetching Census population data for NYC...")
+    import requests
+
+    counties = [fips[2:] for fips in NYC_COUNTY_FIPS]  # 36005 -> 005
+
+    if not CENSUS_API_KEY:
+        logger.error(
+            "CENSUS_API_KEY is not set. The Census Data API rejects requests "
+            "without a key. Request a free key at "
+            "https://api.census.gov/data/key_signup.html and add "
+            "CENSUS_API_KEY=<key> to .env, then re-run `make spatial`."
+        )
+        return None
+    logger.info(f"Fetching ACS {CENSUS_ACS_YEAR} 5-year tract population for NYC...")
 
     try:
-        from cenpy import products
+        base_url = f"https://api.census.gov/data/{CENSUS_ACS_YEAR}/acs/acs5"
+        tracts_all = []
+        for county_fips in counties:
+            params = {
+                "get": "B01001_001E,NAME",
+                "for": "tract:*",
+                "in": f"state:36 county:{county_fips}",
+                "key": CENSUS_API_KEY,
+            }
+            resp = requests.get(base_url, params=params, timeout=30, allow_redirects=False)
+            if resp.is_redirect or "x-datawebapi-keyerror" in resp.headers:
+                raise RuntimeError("Census API rejected CENSUS_API_KEY (missing or invalid key)")
+            resp.raise_for_status()
+            data = resp.json()
+            tracts_all.append(pd.DataFrame(data[1:], columns=data[0]))
 
-        acs = products.ACS(2019)
-        nyc_tracts = acs.from_county(
-            state="36",
-            county=["005", "047", "061", "081", "085"],
-            level="tract",
-            variables=["B01001_001E"],  # Total population
+        tracts_df = pd.concat(tracts_all, ignore_index=True)
+        tracts_df["population"] = pd.to_numeric(
+            tracts_df["B01001_001E"], errors="coerce"
+        ).fillna(0)
+        tracts_df["GEOID"] = tracts_df["state"] + tracts_df["county"] + tracts_df["tract"]
+
+        # 2010-vintage tract boundaries (used by ACS 2010 through 2019)
+        tiger_url = (
+            "https://tigerweb.geo.census.gov/arcgis/rest/services/TIGERweb/"
+            "tigerWMS_ACS2019/MapServer/8/query"
         )
-        nyc_tracts = nyc_tracts.rename(columns={"B01001_001E": "population"})
-        nyc_tracts["population"] = pd.to_numeric(nyc_tracts["population"], errors="coerce").fillna(0)
-        nyc_tracts = nyc_tracts.to_crs("EPSG:4326")
-        logger.info(f"  Fetched {len(nyc_tracts)} Census tracts")
-        return nyc_tracts
+        geom_frames = []
+        for county_fips in counties:
+            params = {
+                "where": f"STATE='36' AND COUNTY='{county_fips}'",
+                "outFields": "GEOID,BASENAME",
+                "outSR": "4326",
+                "f": "geojson",
+                "returnGeometry": "true",
+            }
+            resp = requests.get(tiger_url, params=params, timeout=60)
+            resp.raise_for_status()
+            geom_frames.append(
+                gpd.GeoDataFrame.from_features(resp.json()["features"], crs="EPSG:4326")
+            )
+
+        tracts_geo = pd.concat(geom_frames, ignore_index=True)
+        tracts_geo = tracts_geo.merge(
+            tracts_df[["GEOID", "population"]], on="GEOID", how="left"
+        )
+        n_unmatched = int(tracts_geo["population"].isna().sum())
+        if n_unmatched:
+            logger.warning(f"  {n_unmatched} tract geometries have no population record")
+        tracts_geo["population"] = tracts_geo["population"].fillna(0)
+        logger.info(
+            f"  Fetched {len(tracts_geo)} tracts, "
+            f"total population {int(tracts_geo['population'].sum()):,}"
+        )
+        return tracts_geo
 
     except Exception as e:
-        logger.warning(f"cenpy fetch failed: {e}")
-        logger.info("Attempting fallback Census data fetch...")
-
-        try:
-            import requests
-
-            # Use Census API directly
-            base_url = "https://api.census.gov/data/2019/acs/acs5"
-            tracts_all = []
-
-            for county_fips in ["005", "047", "061", "081", "085"]:
-                params = {
-                    "get": "B01001_001E,NAME",
-                    "for": "tract:*",
-                    "in": f"state:36 county:{county_fips}",
-                }
-                resp = requests.get(base_url, params=params, timeout=30)
-                resp.raise_for_status()
-                data = resp.json()
-                header = data[0]
-                rows = data[1:]
-                df = pd.DataFrame(rows, columns=header)
-                tracts_all.append(df)
-
-            tracts_df = pd.concat(tracts_all, ignore_index=True)
-            tracts_df["population"] = pd.to_numeric(tracts_df["B01001_001E"], errors="coerce").fillna(0)
-            tracts_df["GEOID"] = tracts_df["state"] + tracts_df["county"] + tracts_df["tract"]
-
-            # Fetch tract geometries from Census TIGER
-            tiger_url = "https://tigerweb.geo.census.gov/arcgis/rest/services/TIGERweb/tigerWMS_ACS2019/MapServer/8/query"
-            geom_frames = []
-            for county_fips in ["005", "047", "061", "081", "085"]:
-                params = {
-                    "where": f"STATE='36' AND COUNTY='{county_fips}'",
-                    "outFields": "GEOID,BASENAME",
-                    "outSR": "4326",
-                    "f": "geojson",
-                    "returnGeometry": "true",
-                }
-                resp = requests.get(tiger_url, params=params, timeout=60)
-                resp.raise_for_status()
-                gdf = gpd.GeoDataFrame.from_features(resp.json()["features"], crs="EPSG:4326")
-                geom_frames.append(gdf)
-
-            tracts_geo = pd.concat(geom_frames, ignore_index=True)
-            tracts_geo = tracts_geo.merge(tracts_df[["GEOID", "population"]], on="GEOID", how="left")
-            logger.info(f"  Fetched {len(tracts_geo)} Census tracts via API")
-            return tracts_geo
-
-        except Exception as e2:
-            logger.error(f"Census data fetch failed entirely: {e2}")
-            logger.info("Proceeding without population data")
-            return None
+        # Never log the request URL here: it contains the API key
+        logger.error(f"Census data fetch failed: {type(e).__name__}: {str(e).replace(CENSUS_API_KEY, '***')}")
+        logger.info("Proceeding without population data")
+        return None
 
 
 def spatial_join_population(
@@ -169,8 +179,11 @@ def spatial_join_population(
     """
     Area-weighted interpolation of tract population into DSNY sections.
 
-    For each section, finds overlapping tracts and allocates population
-    proportional to the overlap area.
+    A tract's population is split across the sections it overlaps in
+    proportion to overlap area. The weights are normalized by the tract's
+    total area *inside the section layer*, not its full polygon area: tract
+    polygons extend over water and other uncollected land, and dividing by
+    the full area would silently discard those residents.
     """
     logger.info("Performing area-weighted population interpolation...")
 
@@ -178,16 +191,18 @@ def spatial_join_population(
     sections_proj = sections.to_crs("EPSG:2263")
     tracts_proj = tracts.to_crs("EPSG:2263")
 
-    # Compute tract areas
-    tracts_proj["tract_area"] = tracts_proj.geometry.area
-
     # Overlay (intersection)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        overlay = gpd.overlay(sections_proj, tracts_proj, how="intersection")
+        overlay = gpd.overlay(
+            sections_proj[["Section_Code", "geometry"]],
+            tracts_proj[["GEOID", "population", "geometry"]],
+            how="intersection",
+        )
 
     overlay["overlap_area"] = overlay.geometry.area
-    overlay["area_fraction"] = overlay["overlap_area"] / overlay["tract_area"]
+    overlay["covered_area"] = overlay.groupby("GEOID")["overlap_area"].transform("sum")
+    overlay["area_fraction"] = overlay["overlap_area"] / overlay["covered_area"]
     overlay["pop_allocated"] = overlay["population"] * overlay["area_fraction"]
 
     # Sum allocated population per section
@@ -203,8 +218,15 @@ def spatial_join_population(
     sections = sections.merge(pop_by_section, on="Section_Code", how="left")
     sections["population"] = sections["population"].fillna(0).astype(int)
 
+    tract_total = int(tracts["population"].sum())
+    assigned = int(sections["population"].sum())
+    uncovered = tracts.loc[~tracts["GEOID"].isin(overlay["GEOID"]), "population"].sum()
     logger.info(f"  Population assigned to {(sections['population'] > 0).sum()} / {len(sections)} sections")
-    logger.info(f"  Total population: {sections['population'].sum():,}")
+    logger.info(
+        f"  Total population: {assigned:,} of {tract_total:,} in tracts "
+        f"({assigned / max(tract_total, 1):.1%}); "
+        f"{int(uncovered):,} live in tracts with no section overlap"
+    )
 
     return sections
 
@@ -238,6 +260,12 @@ def main():
         logger.info(f"Saved sections with population to {pop_path}")
     else:
         logger.warning("Skipping population join — Census data unavailable")
+        stale = DATA_SPATIAL / "dsny_sections_with_pop.parquet"
+        if stale.exists():
+            logger.warning(
+                f"{stale.name} from an earlier run is still on disk and was NOT "
+                "refreshed; its population values predate this run"
+            )
 
     logger.info("Spatial processing pipeline complete")
 

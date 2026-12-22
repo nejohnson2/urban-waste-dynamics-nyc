@@ -23,6 +23,7 @@ from src.config import (
     FIGURES_DIR,
     INTERACTIVE_DIR,
     RESULTS_DIR,
+    section_to_district,
     setup_logging,
 )
 
@@ -101,17 +102,17 @@ def plot_cluster_maps(sections: gpd.GeoDataFrame, level: str = "section"):
     if level == "district":
         # Dissolve sections to district level
         sections = sections.copy()
-        sections["District_Code"] = sections["Section_Code"].str[:4]
+        sections["District_Code"] = sections["Section_Code"].map(section_to_district)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            sections = sections.dissolve(by="District_Code", as_index=False)
+            sections = sections[["District_Code", "geometry"]].dissolve(by="District_Code", as_index=False)
 
     n_methods = len(cluster_cols)
     fig, axes = plt.subplots(1, n_methods, figsize=(7 * n_methods, 14))
     if n_methods == 1:
         axes = [axes]
 
-    cmap = plt.cm.get_cmap("Set3", 15)
+    cmap = plt.get_cmap("Set3", 15)
 
     for ax, col in zip(axes, cluster_cols):
         merged = sections.merge(assignments[[group_col, col]], on=group_col, how="left")
@@ -151,10 +152,10 @@ def plot_prediction_error_map(sections: gpd.GeoDataFrame):
 
     # Dissolve to district
     sec = sections.copy()
-    sec["District_Code"] = sec["Section_Code"].str[:4]
+    sec["District_Code"] = sec["Section_Code"].map(section_to_district)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        districts_geo = sec.dissolve(by="District_Code", as_index=False)
+        districts_geo = sec[["District_Code", "geometry"]].dissolve(by="District_Code", as_index=False)
 
     merged = districts_geo.merge(metrics, on="District_Code", how="left")
 
@@ -195,10 +196,10 @@ def create_interactive_cluster_map(sections: gpd.GeoDataFrame, level: str = "sec
 
     geo = sections.copy()
     if level == "district":
-        geo["District_Code"] = geo["Section_Code"].str[:4]
+        geo["District_Code"] = geo["Section_Code"].map(section_to_district)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            geo = geo.dissolve(by="District_Code", as_index=False)
+            geo = geo[["District_Code", "geometry"]].dissolve(by="District_Code", as_index=False)
 
     geo = geo.merge(assignments, on=group_col, how="left")
 

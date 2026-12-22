@@ -2,7 +2,14 @@
 Ensemble forecasting pipeline.
 
 Compares SARIMA, Prophet, XGBoost/LightGBM, and LSTM for predicting
-weekly waste tonnages by district.
+weekly refuse tonnage by district.
+
+Evaluation protocol: every model is fitted on the training period only and
+forecasts the whole test period (TEST_WEEKS weeks) from a single forecast
+origin. No model sees observed test-period values as inputs; the
+autoregressive models (gradient boosting, LSTM) feed their own predictions
+back in. The models are compared side by side; no combined (ensemble)
+forecast is produced.
 
 Usage:
     python -m src.analysis.prediction
@@ -21,6 +28,7 @@ from tqdm import tqdm
 from src.analysis.evaluation import build_comparison_table, compute_prediction_metrics
 from src.config import (
     DATA_PROCESSED,
+    DEV_MODE,
     MODELS_DIR,
     RANDOM_SEED,
     RESULTS_DIR,
@@ -46,6 +54,16 @@ def temporal_split(
     cutoff = max_date - pd.Timedelta(weeks=TEST_WEEKS)
     train = df[df["week_start"] <= cutoff].copy()
     test = df[df["week_start"] > cutoff].copy()
+
+    # The models index weeks by position, so each series must be gap-free
+    # (aggregate.py guarantees this).
+    gaps = df.sort_values("week_start").groupby(group_col, observed=True)["week_start"].apply(
+        lambda w: (w.diff().dropna() != pd.Timedelta(weeks=1)).sum()
+    )
+    if gaps.sum() > 0:
+        raise ValueError(
+            f"{int(gaps.sum())} gaps in weekly series; re-run src.processing.aggregate"
+        )
     logger.info(f"Train: {train['week_start'].min()} to {train['week_start'].max()} ({len(train):,} rows)")
     logger.info(f"Test:  {test['week_start'].min()} to {test['week_start'].max()} ({len(test):,} rows)")
     return train, test
@@ -155,72 +173,116 @@ def run_prophet(train: pd.DataFrame, test: pd.DataFrame, group_col: str) -> pd.D
 
 
 # ---------------------------------------------------------------------------
-# Model 3: Gradient Boosting (global model)
+# Model 3: Gradient Boosting (global model, recursive multi-step forecast)
 # ---------------------------------------------------------------------------
 
-def _build_gb_features(df: pd.DataFrame, group_col: str) -> pd.DataFrame:
-    """Create lag and temporal features for gradient boosting."""
-    df = df.sort_values([group_col, "week_start"]).copy()
+GB_LAGS = [1, 2, 4, 13, 26, 52]
+GB_WINDOWS = [4, 13, 52]
+GB_MIN_HISTORY = max(GB_LAGS)
+GB_FEATURES = (
+    [f"lag_{lag}" for lag in GB_LAGS]
+    + [f"roll_{stat}_{w}" for w in GB_WINDOWS for stat in ("mean", "std")]
+    + ["district_encoded", "year", "month", "week_of_year",
+       "month_sin", "month_cos", "week_sin", "week_cos"]
+)
 
-    # Lag features
-    for lag in [1, 2, 4, 13, 26, 52]:
-        df[f"lag_{lag}"] = df.groupby(group_col)["tons_refuse"].shift(lag)
 
-    # Rolling features
-    for window in [4, 13, 52]:
-        df[f"roll_mean_{window}"] = df.groupby(group_col)["tons_refuse"].transform(
-            lambda x: x.shift(1).rolling(window, min_periods=1).mean()
+def _gb_feature_row(history: np.ndarray, week: pd.Timestamp, district_idx: int) -> list[float]:
+    """
+    Features for predicting `week`, given the series up to the week before.
+
+    This one function builds both the training rows and the forecast-time
+    rows, so the two can never drift apart. During forecasting `history`
+    holds observed training values followed by the model's own predictions.
+    """
+    feats = [history[-lag] for lag in GB_LAGS]
+    for w in GB_WINDOWS:
+        window = history[-w:]
+        feats.append(window.mean())
+        feats.append(window.std(ddof=1) if len(window) > 1 else 0.0)
+
+    week = pd.Timestamp(week)
+    month = week.month
+    woy = int(week.isocalendar().week)
+    feats += [
+        district_idx, week.year, month, woy,
+        np.sin(2 * np.pi * month / 12), np.cos(2 * np.pi * month / 12),
+        np.sin(2 * np.pi * woy / 52), np.cos(2 * np.pi * woy / 52),
+    ]
+    return feats
+
+
+def _gb_training_set(
+    train: pd.DataFrame, group_col: str
+) -> tuple[pd.DataFrame, np.ndarray, dict[str, np.ndarray], dict[str, int]]:
+    """Training matrix from the training period only, plus per-district history."""
+    districts = sorted(train[group_col].astype(str).unique())
+    district_idx = {d: i for i, d in enumerate(districts)}
+
+    rows, targets, histories = [], [], {}
+    for district, grp in train.groupby(train[group_col].astype(str)):
+        grp = grp.sort_values("week_start")
+        y = grp["tons_refuse"].to_numpy(dtype=float)
+        weeks = grp["week_start"].to_numpy()
+        histories[district] = y
+        for i in range(GB_MIN_HISTORY, len(y)):
+            rows.append(_gb_feature_row(y[:i], weeks[i], district_idx[district]))
+            targets.append(y[i])
+
+    X = pd.DataFrame(rows, columns=GB_FEATURES, dtype=float)
+    return X, np.asarray(targets, dtype=float), histories, district_idx
+
+
+def _gb_recursive_forecast(
+    model,
+    histories: dict[str, np.ndarray],
+    district_idx: dict[str, int],
+    test: pd.DataFrame,
+    group_col: str,
+    model_name: str,
+) -> pd.DataFrame:
+    """
+    Forecast every test week from the forecast origin, feeding each
+    prediction back in as the lag input for later weeks. Observed test
+    values are used only as y_true.
+    """
+    hist = {d: h.copy() for d, h in histories.items() if len(h) >= GB_MIN_HISTORY}
+    test = test.assign(**{group_col: test[group_col].astype(str)})
+    test = test[test[group_col].isin(hist)]
+
+    predictions = []
+    for week, week_rows in test.sort_values("week_start").groupby("week_start"):
+        districts = week_rows[group_col].tolist()
+        X = pd.DataFrame(
+            [_gb_feature_row(hist[d], week, district_idx[d]) for d in districts],
+            columns=GB_FEATURES, dtype=float,
         )
-        df[f"roll_std_{window}"] = df.groupby(group_col)["tons_refuse"].transform(
-            lambda x: x.shift(1).rolling(window, min_periods=1).std()
-        )
+        y_pred = model.predict(X)
+        for d, y_true, yp in zip(districts, week_rows["tons_refuse"].to_numpy(), y_pred):
+            hist[d] = np.append(hist[d], yp)
+            predictions.append({
+                group_col: d,
+                "week_start": week,
+                "y_true": y_true,
+                "y_pred": float(yp),
+                "model": model_name,
+            })
 
-    # Temporal features
-    df["month"] = df["week_start"].dt.month
-    df["week_of_year"] = df["week_start"].dt.isocalendar().week.astype(int)
-    df["year"] = df["week_start"].dt.year
-
-    # Cyclical encoding
-    df["month_sin"] = np.sin(2 * np.pi * df["month"] / 12)
-    df["month_cos"] = np.cos(2 * np.pi * df["month"] / 12)
-    df["week_sin"] = np.sin(2 * np.pi * df["week_of_year"] / 52)
-    df["week_cos"] = np.cos(2 * np.pi * df["week_of_year"] / 52)
-
-    # District encoding
-    df["district_encoded"] = pd.Categorical(df[group_col]).codes
-
-    return df
+    return pd.DataFrame(predictions)
 
 
 def run_gradient_boosting(
-    train: pd.DataFrame, test: pd.DataFrame, group_col: str
+    train: pd.DataFrame, test: pd.DataFrame, group_col: str, save: bool = True
 ) -> pd.DataFrame:
     """Global XGBoost + LightGBM models across all districts."""
     import lightgbm as lgb
     import xgboost as xgb
 
-    logger.info("Running Gradient Boosting forecasting...")
+    logger.info("Running Gradient Boosting forecasting (recursive multi-step)...")
 
-    # Build features on combined data, then split
-    combined = pd.concat([train, test], ignore_index=True)
-    combined = _build_gb_features(combined, group_col)
+    X_train, y_train, histories, district_idx = _gb_training_set(train, group_col)
+    logger.info(f"  Training matrix: {X_train.shape}")
 
-    cutoff = train["week_start"].max()
-    feat_train = combined[combined["week_start"] <= cutoff].dropna()
-    feat_test = combined[combined["week_start"] > cutoff].dropna()
-
-    feature_cols = [c for c in feat_train.columns if c.startswith(("lag_", "roll_", "district_"))]
-    feature_cols += ["year", "month", "week_of_year", "month_sin", "month_cos", "week_sin", "week_cos"]
-    feature_cols = [c for c in feature_cols if c in feat_train.columns]
-
-    X_train = feat_train[feature_cols].values
-    y_train = feat_train["tons_refuse"].values
-    X_test = feat_test[feature_cols].values
-    y_test = feat_test["tons_refuse"].values
-
-    predictions = []
-
-    # XGBoost
     logger.info("  Training XGBoost...")
     xgb_model = xgb.XGBRegressor(
         n_estimators=500,
@@ -231,75 +293,66 @@ def run_gradient_boosting(
         random_state=RANDOM_SEED,
         n_jobs=-1,
     )
-    xgb_model.fit(X_train, y_train, eval_set=[(X_test, y_test)], verbose=False)
-    xgb_pred = xgb_model.predict(X_test)
+    xgb_model.fit(X_train, y_train)
+    xgb_preds = _gb_recursive_forecast(
+        xgb_model, histories, district_idx, test, group_col, "XGBoost"
+    )
 
-    # Save feature importance
-    importance = pd.DataFrame({
-        "feature": feature_cols,
-        "importance": xgb_model.feature_importances_,
-    }).sort_values("importance", ascending=False)
-    importance.to_csv(RESULTS_DIR / "xgb_feature_importance.csv", index=False)
-
-    for i, (_, row) in enumerate(feat_test.iterrows()):
-        predictions.append({
-            group_col: row[group_col],
-            "week_start": row["week_start"],
-            "y_true": row["tons_refuse"],
-            "y_pred": xgb_pred[i],
-            "model": "XGBoost",
-        })
-
-    # LightGBM
     logger.info("  Training LightGBM...")
     lgb_model = lgb.LGBMRegressor(
         n_estimators=500,
         max_depth=6,
         learning_rate=0.05,
         subsample=0.8,
+        subsample_freq=1,
         colsample_bytree=0.8,
         random_state=RANDOM_SEED,
         n_jobs=-1,
         verbose=-1,
     )
-    lgb_model.fit(X_train, y_train, eval_set=[(X_test, y_test)])
-    lgb_pred = lgb_model.predict(X_test)
+    lgb_model.fit(X_train, y_train)
+    lgb_preds = _gb_recursive_forecast(
+        lgb_model, histories, district_idx, test, group_col, "LightGBM"
+    )
 
-    for i, (_, row) in enumerate(feat_test.iterrows()):
-        predictions.append({
-            group_col: row[group_col],
-            "week_start": row["week_start"],
-            "y_true": row["tons_refuse"],
-            "y_pred": lgb_pred[i],
-            "model": "LightGBM",
-        })
+    if save:
+        importance = pd.DataFrame({
+            "feature": GB_FEATURES,
+            "importance": xgb_model.feature_importances_,
+        }).sort_values("importance", ascending=False)
+        importance.to_csv(RESULTS_DIR / "xgb_feature_importance.csv", index=False)
 
-    # Save models
-    MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    xgb_model.save_model(str(MODELS_DIR / "xgb_model.json"))
-    lgb_model.booster_.save_model(str(MODELS_DIR / "lgb_model.txt"))
+        MODELS_DIR.mkdir(parents=True, exist_ok=True)
+        xgb_model.save_model(str(MODELS_DIR / "xgb_model.json"))
+        lgb_model.booster_.save_model(str(MODELS_DIR / "lgb_model.txt"))
 
-    return pd.DataFrame(predictions)
+    return pd.concat([xgb_preds, lgb_preds], ignore_index=True)
 
 
 # ---------------------------------------------------------------------------
-# Model 4: LSTM (PyTorch)
+# Model 4: LSTM (PyTorch, recursive multi-step forecast)
 # ---------------------------------------------------------------------------
+
+LSTM_FEATURES = ["tons_refuse", "tons_paper", "tons_mgp"]  # refuse first
+
 
 class WasteLSTM(nn.Module):
-    """Simple LSTM for waste tonnage forecasting."""
+    """
+    LSTM that maps the last LOOKBACK weeks of all streams to next week's
+    value of every stream, so its output can be fed back in as input.
+    """
 
-    def __init__(self, input_dim: int, hidden_dim: int = 64, n_layers: int = 2):
+    def __init__(self, n_features: int, hidden_dim: int = 64, n_layers: int = 2):
         super().__init__()
         self.lstm = nn.LSTM(
-            input_dim, hidden_dim, n_layers,
+            n_features, hidden_dim, n_layers,
             batch_first=True, dropout=0.2,
         )
-        self.fc = nn.Linear(hidden_dim, 1)
+        self.fc = nn.Linear(hidden_dim, n_features)
 
     def forward(self, x):
         out, _ = self.lstm(x)
-        return self.fc(out[:, -1, :]).squeeze(-1)
+        return self.fc(out[:, -1, :])
 
 
 def _get_device() -> torch.device:
@@ -313,109 +366,132 @@ def _get_device() -> torch.device:
 
 def _build_lstm_sequences(
     df: pd.DataFrame, group_col: str, lookback: int = LOOKBACK
-) -> tuple[np.ndarray, np.ndarray, list]:
-    """Build (lookback, features) sequences for LSTM."""
-    feature_cols = ["tons_refuse", "tons_paper", "tons_mgp"]
-
-    sequences = []
-    targets = []
-    meta = []  # (district, week_start) for each target
-
-    for district, grp in df.groupby(group_col):
-        grp = grp.sort_values("week_start")
-        vals = grp[feature_cols].values
-        weeks = grp["week_start"].values
-
-        for i in range(lookback, len(grp)):
+) -> tuple[np.ndarray, np.ndarray]:
+    """(lookback, n_features) input windows and next-week targets for all streams."""
+    sequences, targets = [], []
+    for _, grp in df.groupby(df[group_col].astype(str)):
+        vals = grp.sort_values("week_start")[LSTM_FEATURES].to_numpy(dtype=float)
+        for i in range(lookback, len(vals)):
             sequences.append(vals[i - lookback:i])
-            targets.append(vals[i, 0])  # predict refuse
-            meta.append((district, weeks[i]))
+            targets.append(vals[i])
+    n_feat = len(LSTM_FEATURES)
+    return (
+        np.asarray(sequences, dtype=float).reshape(-1, lookback, n_feat),
+        np.asarray(targets, dtype=float).reshape(-1, n_feat),
+    )
 
-    return np.array(sequences), np.array(targets), meta
 
-
-def run_lstm(train: pd.DataFrame, test: pd.DataFrame, group_col: str) -> pd.DataFrame:
-    """Train LSTM and forecast on test set."""
-    logger.info("Running LSTM forecasting...")
-    device = _get_device()
+def run_lstm(
+    train: pd.DataFrame,
+    test: pd.DataFrame,
+    group_col: str,
+    n_epochs: int = 50,
+    save: bool = True,
+    device: torch.device | None = None,
+) -> pd.DataFrame:
+    """
+    Train on windows that lie entirely in the training period, then forecast
+    the test period recursively from the last training window. Observed test
+    values are used only as y_true.
+    """
+    logger.info("Running LSTM forecasting (recursive multi-step)...")
+    device = device or _get_device()
     logger.info(f"  Using device: {device}")
 
-    # Build sequences
-    combined = pd.concat([train, test], ignore_index=True)
-    cutoff = train["week_start"].max()
-
-    X_all, y_all, meta_all = _build_lstm_sequences(combined, group_col)
-
-    # Split by cutoff date
-    train_mask = np.array([m[1] <= cutoff for m in meta_all])
-    X_train, y_train = X_all[train_mask], y_all[train_mask]
-    X_test, y_test = X_all[~train_mask], y_all[~train_mask]
-    meta_test = [m for m, mask in zip(meta_all, ~train_mask) if mask]
-
-    if len(X_train) == 0 or len(X_test) == 0:
+    X_train, Y_train = _build_lstm_sequences(train, group_col)
+    if len(X_train) == 0:
         logger.warning("  Insufficient data for LSTM")
         return pd.DataFrame()
 
-    # Normalize
+    # Normalize with training statistics (per stream)
     mean = X_train.mean(axis=(0, 1))
     std = X_train.std(axis=(0, 1)) + 1e-8
     X_train_norm = (X_train - mean) / std
-    X_test_norm = (X_test - mean) / std
+    Y_train_norm = (Y_train - mean) / std
 
-    y_mean = y_train.mean()
-    y_std = y_train.std() + 1e-8
-    y_train_norm = (y_train - y_mean) / y_std
-
-    # DataLoaders
     train_ds = TensorDataset(
         torch.FloatTensor(X_train_norm),
-        torch.FloatTensor(y_train_norm),
+        torch.FloatTensor(Y_train_norm),
     )
-    train_loader = DataLoader(train_ds, batch_size=64, shuffle=True)
+    train_loader = DataLoader(
+        train_ds, batch_size=64, shuffle=True,
+        generator=torch.Generator().manual_seed(RANDOM_SEED),
+    )
 
-    # Model
-    model = WasteLSTM(input_dim=X_train.shape[2]).to(device)
+    torch.manual_seed(RANDOM_SEED)
+    model = WasteLSTM(n_features=len(LSTM_FEATURES)).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
     criterion = nn.MSELoss()
 
-    # Training
-    n_epochs = 50
-    for epoch in range(n_epochs):
+    for epoch in tqdm(range(n_epochs), desc="  LSTM epochs"):
         model.train()
-        epoch_loss = 0
+        epoch_loss = 0.0
         for xb, yb in train_loader:
             xb, yb = xb.to(device), yb.to(device)
-            pred = model(xb)
-            loss = criterion(pred, yb)
+            loss = criterion(model(xb), yb)
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
             epoch_loss += loss.item()
 
-        if (epoch + 1) % 10 == 0:
+        if (epoch + 1) % 10 == 0 or epoch + 1 == n_epochs:
             logger.info(f"    Epoch {epoch+1}/{n_epochs}, loss={epoch_loss/len(train_loader):.4f}")
 
-    # Predict
+    # Forecast origin: the last LOOKBACK training weeks of each district
+    test = test.assign(**{group_col: test[group_col].astype(str)})
+    test_by_district = {
+        d: g.sort_values("week_start") for d, g in test.groupby(group_col)
+    }
+    districts, windows = [], []
+    for d, grp in train.groupby(train[group_col].astype(str)):
+        if d in test_by_district and len(grp) >= LOOKBACK:
+            vals = grp.sort_values("week_start")[LSTM_FEATURES].to_numpy(dtype=float)
+            districts.append(d)
+            windows.append((vals[-LOOKBACK:] - mean) / std)
+
+    if not districts:
+        logger.warning("  No district has both a full lookback window and test data")
+        return pd.DataFrame()
+
+    horizon = max(len(test_by_district[d]) for d in districts)
+    window = torch.FloatTensor(np.stack(windows)).to(device)
+    steps = []
     model.eval()
     with torch.no_grad():
-        X_test_t = torch.FloatTensor(X_test_norm).to(device)
-        preds_norm = model(X_test_t).cpu().numpy()
+        for _ in range(horizon):
+            nxt = model(window)                       # (n_districts, n_features)
+            steps.append(nxt.cpu().numpy())
+            window = torch.cat([window[:, 1:, :], nxt.unsqueeze(1)], dim=1)
 
-    preds = preds_norm * y_std + y_mean
+    # (n_districts, horizon) refuse forecasts in tons
+    refuse = np.stack(steps, axis=1)[:, :, 0] * std[0] + mean[0]
 
-    # Save model
-    MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    torch.save(model.state_dict(), MODELS_DIR / "lstm_model.pt")
+    if save:
+        MODELS_DIR.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "state_dict": model.state_dict(),
+                "features": LSTM_FEATURES,
+                "lookback": LOOKBACK,
+                "mean": mean.tolist(),
+                "std": std.tolist(),
+                "n_epochs": n_epochs,
+                "seed": RANDOM_SEED,
+            },
+            MODELS_DIR / "lstm_model.pt",
+        )
 
     predictions = []
-    for i, (district, week) in enumerate(meta_test):
-        predictions.append({
-            group_col: district,
-            "week_start": pd.Timestamp(week),
-            "y_true": y_test[i],
-            "y_pred": preds[i],
-            "model": "LSTM",
-        })
+    for i, d in enumerate(districts):
+        te = test_by_district[d]
+        for step, (week, y_true) in enumerate(zip(te["week_start"], te["tons_refuse"])):
+            predictions.append({
+                group_col: d,
+                "week_start": pd.Timestamp(week),
+                "y_true": y_true,
+                "y_pred": float(refuse[i, step]),
+                "model": "LSTM",
+            })
 
     return pd.DataFrame(predictions)
 
@@ -428,6 +504,11 @@ def main():
     set_seeds()
     logger.info("=" * 60)
     logger.info("Starting prediction pipeline")
+    logger.info(f"Dev mode: {DEV_MODE}")
+    logger.info(
+        f"Protocol: {TEST_WEEKS}-week-ahead forecasts from a single origin; "
+        "no test-period observations are used as model inputs"
+    )
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
@@ -482,9 +563,11 @@ def main():
     comparison.to_csv(RESULTS_DIR / "prediction_comparison.csv")
     logger.info(f"\nModel comparison:\n{comparison.to_string()}")
 
-    # Per-district metrics for best model
+    # Per-district metrics for the model with the lowest pooled test RMSE.
+    # This is a description of the test results, not a model-selection
+    # procedure: the test set is used to pick it.
     best_model = comparison["rmse"].idxmin()
-    logger.info(f"\nBest model by RMSE: {best_model}")
+    logger.info(f"\nLowest test RMSE: {best_model}")
 
     best_preds = results[results["model"] == best_model]
     district_metrics = []

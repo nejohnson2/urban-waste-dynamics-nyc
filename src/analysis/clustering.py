@@ -15,19 +15,19 @@ import warnings
 import numpy as np
 import pandas as pd
 from scipy.cluster.hierarchy import fcluster, linkage
-from scipy.spatial.distance import squareform
 from sklearn.cluster import DBSCAN, KMeans
 from sklearn.decomposition import PCA
+from sklearn.metrics import silhouette_score
 from sklearn.neighbors import NearestNeighbors
 from sklearn.preprocessing import StandardScaler
 from tqdm import tqdm
 from tslearn.clustering import TimeSeriesKMeans
-from tslearn.metrics import dtw as tslearn_dtw
-from tslearn.preprocessing import TimeSeriesScalerMeanVariance
+from tslearn.metrics import cdist_dtw
 
 from src.analysis.evaluation import compute_cluster_metrics, silhouette_by_k
 from src.config import (
     DATA_PROCESSED,
+    DEV_MODE,
     RANDOM_SEED,
     RESULTS_DIR,
     STREAM_COL_NAMES,
@@ -38,6 +38,7 @@ from src.config import (
 logger = setup_logging("clustering")
 
 K_RANGE = range(2, 16)
+DBSCAN_MIN_SAMPLES = 3
 
 
 # ---------------------------------------------------------------------------
@@ -112,99 +113,109 @@ def build_multistream_features(
 
 # ---------------------------------------------------------------------------
 # Clustering methods
+#
+# Every method is scored on the same row-z-scored matrix X with Euclidean
+# silhouette / Calinski-Harabasz / Davies-Bouldin, so the numbers in
+# cluster_metrics.csv are comparable across methods. DTW K-Means additionally
+# reports (and selects k by) a silhouette computed from DTW distances.
 # ---------------------------------------------------------------------------
 
+def _k_candidates(n_samples: int, k_range: range = K_RANGE) -> list[int]:
+    """Values of k that are valid for n_samples (silhouette needs k <= n - 1)."""
+    return [k for k in k_range if k <= n_samples - 1]
+
+
+def _warn_if_boundary(method: str, best_k: int, ks: list[int]) -> None:
+    """A best k at the edge of the search range is not a real optimum."""
+    if len(ks) > 1 and best_k in (ks[0], ks[-1]):
+        logger.warning(
+            f"    {method}: best k={best_k} is at the edge of the search range "
+            f"[{ks[0]}, {ks[-1]}]; treat it as 'no clear optimum'"
+        )
+
+
+def _best_k(sil_df: pd.DataFrame, col: str = "silhouette") -> tuple[int, float]:
+    idx = sil_df[col].idxmax()
+    return int(sil_df.loc[idx, "k"]), float(sil_df.loc[idx, col])
+
+
 def run_kmeans(X: np.ndarray, k_range: range = K_RANGE) -> dict:
-    """Standard K-Means with PCA initialization and silhouette analysis."""
+    """K-Means fitted in PCA space (95% variance), scored on X."""
     logger.info("  Running K-Means...")
 
-    # PCA for initialization (retain 95% variance)
     pca = PCA(n_components=0.95, random_state=RANDOM_SEED)
     X_pca = pca.fit_transform(X)
-    n_components = X_pca.shape[1]
-    logger.info(f"    PCA: {X.shape[1]} features → {n_components} components (95% var)")
+    logger.info(f"    PCA: {X.shape[1]} features → {X_pca.shape[1]} components (95% var)")
 
-    # Evaluate k range
-    sil_results = silhouette_by_k(X_pca, k_range)
-    best_k = sil_results.loc[sil_results["silhouette"].idxmax(), "k"]
-    logger.info(f"    Best k={best_k} (silhouette={sil_results['silhouette'].max():.3f})")
+    ks = _k_candidates(X.shape[0], k_range)
+    sil_results = silhouette_by_k(X_pca, ks, X_score=X)
+    best_k, best_sil = _best_k(sil_results)
+    logger.info(f"    Best k={best_k} (silhouette={best_sil:.3f})")
+    _warn_if_boundary("K-Means", best_k, ks)
 
-    # Final model
-    km = KMeans(n_clusters=int(best_k), n_init=10, random_state=RANDOM_SEED)
+    km = KMeans(n_clusters=best_k, n_init=10, random_state=RANDOM_SEED)
     labels = km.fit_predict(X_pca)
-    metrics = compute_cluster_metrics(X_pca, labels)
-    metrics["best_k"] = int(best_k)
+    metrics = compute_cluster_metrics(X, labels)
+    metrics["best_k"] = best_k
     metrics["method"] = "KMeans"
 
-    return {
-        "labels": labels,
-        "metrics": metrics,
-        "sil_by_k": sil_results,
-        "centers": km.cluster_centers_,
-        "X_pca": X_pca,
-        "pca": pca,
-    }
+    return {"labels": labels, "metrics": metrics, "sil_by_k": sil_results}
 
 
 def run_dtw_kmeans(X: np.ndarray, k_range: range = K_RANGE) -> dict:
-    """Time Series K-Means with DTW distance (tslearn)."""
+    """Time Series K-Means with DTW distance (tslearn); k chosen by DTW silhouette."""
     logger.info("  Running DTW K-Means...")
 
-    # Reshape for tslearn: (n_samples, n_timesteps, 1)
+    # Reshape for tslearn: (n_samples, n_timesteps, 1). X is already z-scored per row.
     X_ts = X.reshape(X.shape[0], X.shape[1], 1)
 
-    # Scale
-    scaler = TimeSeriesScalerMeanVariance()
-    X_ts = scaler.fit_transform(X_ts)
+    # Pairwise DTW distances, computed once and reused for every k
+    logger.info("    Computing pairwise DTW distance matrix...")
+    D = cdist_dtw(X_ts, n_jobs=-1)
+    np.fill_diagonal(D, 0.0)
 
-    # Evaluate k range (subset for speed — DTW is expensive)
-    best_sil = -1
-    best_k = 2
-    sil_results = []
-
-    for k in tqdm(k_range, desc="    DTW k-search"):
+    def fit(k: int, max_iter: int) -> np.ndarray:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             model = TimeSeriesKMeans(
                 n_clusters=k,
                 metric="dtw",
-                max_iter=30,
+                max_iter=max_iter,
                 random_state=RANDOM_SEED,
                 n_jobs=-1,
             )
-            labels = model.fit_predict(X_ts)
+            return model.fit_predict(X_ts)
 
-        if len(set(labels)) >= 2:
-            sil = compute_cluster_metrics(X_ts.reshape(X_ts.shape[0], -1), labels)["silhouette"]
-        else:
-            sil = np.nan
+    def dtw_silhouette(labels: np.ndarray) -> float:
+        if len(set(labels)) < 2:
+            return np.nan
+        return float(silhouette_score(D, labels, metric="precomputed"))
 
-        sil_results.append({"k": k, "silhouette": sil})
-        if not np.isnan(sil) and sil > best_sil:
-            best_sil = sil
-            best_k = k
+    ks = _k_candidates(X.shape[0], k_range)
+    rows = []
+    for k in tqdm(ks, desc="    DTW k-search"):
+        labels = fit(k, max_iter=30)
+        rows.append({
+            "k": k,
+            "silhouette": compute_cluster_metrics(X, labels)["silhouette"],
+            "silhouette_dtw": dtw_silhouette(labels),
+        })
+    sil_results = pd.DataFrame(rows)
 
-    logger.info(f"    Best k={best_k} (silhouette={best_sil:.3f})")
+    if sil_results["silhouette_dtw"].notna().any():
+        best_k, best_sil = _best_k(sil_results, "silhouette_dtw")
+    else:
+        best_k, best_sil = ks[0], np.nan
+    logger.info(f"    Best k={best_k} (DTW silhouette={best_sil:.3f})")
+    _warn_if_boundary("DTW K-Means", best_k, ks)
 
-    # Final model at best k
-    model = TimeSeriesKMeans(
-        n_clusters=best_k,
-        metric="dtw",
-        max_iter=50,
-        random_state=RANDOM_SEED,
-        n_jobs=-1,
-    )
-    labels = model.fit_predict(X_ts)
-    metrics = compute_cluster_metrics(X_ts.reshape(X_ts.shape[0], -1), labels)
+    labels = fit(best_k, max_iter=50)
+    metrics = compute_cluster_metrics(X, labels)
+    metrics["silhouette_dtw"] = dtw_silhouette(labels)
     metrics["best_k"] = best_k
     metrics["method"] = "DTW_KMeans"
 
-    return {
-        "labels": labels,
-        "metrics": metrics,
-        "sil_by_k": pd.DataFrame(sil_results),
-        "centers": model.cluster_centers_,
-    }
+    return {"labels": labels, "metrics": metrics, "sil_by_k": sil_results}
 
 
 def run_hierarchical(X: np.ndarray, k_range: range = K_RANGE) -> dict:
@@ -213,69 +224,68 @@ def run_hierarchical(X: np.ndarray, k_range: range = K_RANGE) -> dict:
 
     Z = linkage(X, method="ward")
 
-    # Evaluate k range
-    best_sil = -1
-    best_k = 2
-    sil_results = []
-
-    for k in k_range:
+    ks = _k_candidates(X.shape[0], k_range)
+    rows = []
+    for k in ks:
         labels = fcluster(Z, t=k, criterion="maxclust")
-        sil = compute_cluster_metrics(X, labels)["silhouette"]
-        sil_results.append({"k": k, "silhouette": sil})
-        if not np.isnan(sil) and sil > best_sil:
-            best_sil = sil
-            best_k = k
+        rows.append({"k": k, "silhouette": compute_cluster_metrics(X, labels)["silhouette"]})
+    sil_results = pd.DataFrame(rows)
 
+    best_k, best_sil = _best_k(sil_results)
     logger.info(f"    Best k={best_k} (silhouette={best_sil:.3f})")
+    _warn_if_boundary("Hierarchical", best_k, ks)
 
     labels = fcluster(Z, t=best_k, criterion="maxclust")
     metrics = compute_cluster_metrics(X, labels)
     metrics["best_k"] = best_k
     metrics["method"] = "Hierarchical"
 
-    return {
-        "labels": labels,
-        "metrics": metrics,
-        "sil_by_k": pd.DataFrame(sil_results),
-        "linkage": Z,
-    }
+    return {"labels": labels, "metrics": metrics, "sil_by_k": sil_results, "linkage": Z}
 
 
-def run_dbscan(X: np.ndarray) -> dict:
-    """DBSCAN with automatic epsilon via k-distance plot."""
+def knee_point(sorted_values: np.ndarray) -> int:
+    """
+    Index of the knee of an increasing curve: the point furthest below the
+    straight line joining its first and last values (the 'kneedle' rule).
+    """
+    y = np.asarray(sorted_values, dtype=float)
+    n = len(y)
+    span = y[-1] - y[0]
+    if n < 3 or span <= 0:
+        return n // 2
+    x = np.linspace(0.0, 1.0, n)
+    return int(np.argmax(x - (y - y[0]) / span))
+
+
+def run_dbscan(X: np.ndarray, min_samples: int = DBSCAN_MIN_SAMPLES) -> dict:
+    """DBSCAN with eps taken from the knee of the sorted k-distance curve."""
     logger.info("  Running DBSCAN...")
 
-    # Find optimal eps using k-nearest neighbors
-    k = min(5, X.shape[0] - 1)
-    nn = NearestNeighbors(n_neighbors=k)
-    nn.fit(X)
-    distances, _ = nn.kneighbors(X)
+    # Distance to the min_samples-th neighbour (the point itself counts,
+    # matching sklearn's definition of min_samples)
+    k = min(min_samples, X.shape[0])
+    distances, _ = NearestNeighbors(n_neighbors=k).fit(X).kneighbors(X)
     k_dists = np.sort(distances[:, -1])
 
-    # Knee detection: find point of maximum curvature
-    diffs = np.diff(k_dists)
-    diffs2 = np.diff(diffs)
-    knee_idx = np.argmax(diffs2) + 1 if len(diffs2) > 0 else len(k_dists) // 2
-    eps = k_dists[knee_idx]
-    logger.info(f"    Auto eps={eps:.3f} (knee at index {knee_idx})")
+    knee_idx = knee_point(k_dists)
+    eps = float(k_dists[knee_idx])
+    logger.info(f"    Auto eps={eps:.3f} (knee at index {knee_idx} of {len(k_dists)})")
 
-    db = DBSCAN(eps=eps, min_samples=3)
-    labels = db.fit_predict(X)
+    labels = DBSCAN(eps=eps, min_samples=min_samples).fit_predict(X)
 
     n_clusters = len(set(labels) - {-1})
-    n_noise = (labels == -1).sum()
+    n_noise = int((labels == -1).sum())
     logger.info(f"    Found {n_clusters} clusters, {n_noise} noise points")
+    if n_clusters < 2:
+        logger.warning("    DBSCAN found fewer than 2 clusters; its metrics are undefined")
 
+    # Scores exclude noise points, so read them together with n_noise
     metrics = compute_cluster_metrics(X, labels)
     metrics["eps"] = eps
-    metrics["n_noise"] = int(n_noise)
+    metrics["n_noise"] = n_noise
     metrics["method"] = "DBSCAN"
 
-    return {
-        "labels": labels,
-        "metrics": metrics,
-        "k_distances": k_dists,
-    }
+    return {"labels": labels, "metrics": metrics}
 
 
 # ---------------------------------------------------------------------------
@@ -286,22 +296,23 @@ def cluster_level(
     df: pd.DataFrame,
     group_col: str,
     level_name: str,
-) -> pd.DataFrame:
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
-    Run all clustering methods for a single aggregation level.
+    Run all clustering methods for a single aggregation level and save the
+    per-level artifacts (silhouette curves, linkage, feature matrix).
 
-    Returns DataFrame with cluster assignments for each method.
+    Returns (assignments, metrics); both empty if there are too few groups.
     """
     logger.info(f"\n{'='*40}")
     logger.info(f"Clustering at {level_name} level ({group_col})")
 
-    # Build feature matrix (refuse only for primary clustering)
+    # Build feature matrix (refuse stream only)
     X, group_ids = build_feature_matrix(df, group_col, "tons_refuse")
     logger.info(f"Feature matrix: {X.shape} (groups × weeks)")
 
     if X.shape[0] < 5:
         logger.warning(f"Too few groups ({X.shape[0]}) for meaningful clustering")
-        return pd.DataFrame()
+        return pd.DataFrame(), pd.DataFrame()
 
     # Run all methods
     results = {}
@@ -328,17 +339,15 @@ def cluster_level(
 
     # Save silhouette-by-k curves
     for method_name in ["kmeans", "dtw_kmeans", "hierarchical"]:
-        if "sil_by_k" in results[method_name]:
-            sil_df = results[method_name]["sil_by_k"]
-            sil_df["method"] = method_name
-            sil_df["level"] = level_name
-            sil_path = RESULTS_DIR / f"silhouette_{level_name}_{method_name}.csv"
-            sil_df.to_csv(sil_path, index=False)
+        sil_df = results[method_name]["sil_by_k"].copy()
+        sil_df["method"] = method_name
+        sil_df["level"] = level_name
+        sil_df.to_csv(RESULTS_DIR / f"silhouette_{level_name}_{method_name}.csv", index=False)
 
-    # Save linkage matrix for dendrogram visualization
-    if "linkage" in results["hierarchical"]:
-        linkage_path = RESULTS_DIR / f"linkage_{level_name}.npy"
-        np.save(linkage_path, results["hierarchical"]["linkage"])
+    # Save linkage matrix and the feature matrix for visualization
+    np.save(RESULTS_DIR / f"linkage_{level_name}.npy", results["hierarchical"]["linkage"])
+    np.save(RESULTS_DIR / f"feature_matrix_{level_name}.npy", X)
+    pd.Series(group_ids).to_csv(RESULTS_DIR / f"feature_ids_{level_name}.csv", index=False)
 
     return assignments, metrics_df
 
@@ -347,6 +356,7 @@ def main():
     set_seeds()
     logger.info("=" * 60)
     logger.info("Starting temporal clustering pipeline")
+    logger.info(f"Dev mode: {DEV_MODE}")
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -354,8 +364,8 @@ def main():
     district_path = DATA_PROCESSED / "weekly_district.parquet"
     section_path = DATA_PROCESSED / "weekly_section.parquet"
 
-    if not district_path.exists():
-        logger.error(f"District data not found: {district_path}. Run aggregate.py first.")
+    if not district_path.exists() or not section_path.exists():
+        logger.error(f"Weekly data not found in {DATA_PROCESSED}. Run aggregate.py first.")
         sys.exit(1)
 
     df_district = pd.read_parquet(district_path)
@@ -363,33 +373,23 @@ def main():
     logger.info(f"Loaded district data: {df_district.shape}")
     logger.info(f"Loaded section data: {df_section.shape}")
 
-    # Cluster at district level
-    dist_assignments, dist_metrics = cluster_level(
-        df_district, "District_Code", "district"
-    )
-
-    # Cluster at section level
-    sect_assignments, sect_metrics = cluster_level(
-        df_section, "Section_Code", "section"
-    )
-
-    # Save results
-    dist_assignments.to_parquet(RESULTS_DIR / "cluster_assignments_district.parquet", index=False)
-    sect_assignments.to_parquet(RESULTS_DIR / "cluster_assignments_section.parquet", index=False)
-
-    all_metrics = pd.concat([dist_metrics, sect_metrics], ignore_index=True)
-    all_metrics.to_csv(RESULTS_DIR / "cluster_metrics.csv", index=False)
-    logger.info(f"\nAll metrics saved to {RESULTS_DIR / 'cluster_metrics.csv'}")
-
-    # Also save the feature matrices for visualization
+    all_metrics = []
     for level, df_level, group_col in [
         ("district", df_district, "District_Code"),
         ("section", df_section, "Section_Code"),
     ]:
-        X, ids = build_feature_matrix(df_level, group_col, "tons_refuse")
-        np.save(RESULTS_DIR / f"feature_matrix_{level}.npy", X)
-        pd.Series(ids).to_csv(RESULTS_DIR / f"feature_ids_{level}.csv", index=False)
+        assignments, metrics = cluster_level(df_level, group_col, level)
+        if assignments.empty:
+            continue
+        assignments.to_parquet(RESULTS_DIR / f"cluster_assignments_{level}.parquet", index=False)
+        all_metrics.append(metrics)
 
+    if not all_metrics:
+        logger.error("No level had enough groups to cluster")
+        sys.exit(1)
+
+    pd.concat(all_metrics, ignore_index=True).to_csv(RESULTS_DIR / "cluster_metrics.csv", index=False)
+    logger.info(f"\nAll metrics saved to {RESULTS_DIR / 'cluster_metrics.csv'}")
     logger.info("Clustering pipeline complete")
 
 

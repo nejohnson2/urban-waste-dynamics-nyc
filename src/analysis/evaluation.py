@@ -13,6 +13,8 @@ from sklearn.metrics import (
     silhouette_score,
 )
 
+from src.config import RANDOM_SEED
+
 
 # ---------------------------------------------------------------------------
 # Clustering metrics
@@ -61,24 +63,30 @@ def compute_cluster_metrics(X: np.ndarray, labels: np.ndarray) -> dict:
     }
 
 
-def silhouette_by_k(X: np.ndarray, k_range: range, method: str = "kmeans") -> pd.DataFrame:
+def silhouette_by_k(
+    X: np.ndarray,
+    k_range,
+    X_score: np.ndarray | None = None,
+    random_state: int = RANDOM_SEED,
+) -> pd.DataFrame:
     """
-    Compute silhouette scores across a range of k values.
+    Fit K-Means on X for each k and compute the silhouette score.
 
-    Returns DataFrame with columns: k, silhouette, inertia (for kmeans).
+    X_score : matrix to score the labels on (defaults to X). Pass the
+        original feature matrix when X is a reduced representation, so that
+        scores are comparable with other methods.
+
+    Returns DataFrame with columns: k, silhouette, inertia.
     """
     from sklearn.cluster import KMeans
 
+    X_score = X if X_score is None else X_score
     results = []
     for k in k_range:
-        km = KMeans(n_clusters=k, n_init=10, random_state=42)
+        km = KMeans(n_clusters=k, n_init=10, random_state=random_state)
         labels = km.fit_predict(X)
-        sil = silhouette_score(X, labels) if k > 1 else np.nan
-        results.append({
-            "k": k,
-            "silhouette": sil,
-            "inertia": km.inertia_,
-        })
+        sil = silhouette_score(X_score, labels) if len(set(labels)) > 1 else np.nan
+        results.append({"k": k, "silhouette": sil, "inertia": km.inertia_})
 
     return pd.DataFrame(results)
 

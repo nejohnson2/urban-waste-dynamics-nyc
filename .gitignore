@@ -12,6 +12,7 @@ build/
 # Data files (large — not tracked in git)
 data/raw/
 data/processed/
+data/dev/
 data/spatial/
 resources/DSNY/workcomp_extract.csv
 
